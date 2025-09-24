@@ -1,0 +1,5 @@
+gmail,password,role
+admin@gmail.com,123,admin
+2,3,student
+2,3,student
+2,3,student

@@ -1,0 +1,785 @@
+import os
+import sys
+import glob
+import pathlib
+
+base = pathlib.Path(sys.base_prefix)
+tcl_dirs = sorted(glob.glob(str(base / "tcl" / "tcl*")), reverse=True)
+tk_dirs = sorted(glob.glob(str(base / "tcl" / "tk*")), reverse=True)
+if tcl_dirs and tk_dirs:
+    os.environ.setdefault("TCL_LIBRARY", tcl_dirs[0])
+    os.environ.setdefault("TK_LIBRARY", tk_dirs[0])
+dlls_dir = base / "DLLs"
+if dlls_dir.exists():
+    try:
+        os.add_dll_directory(str(dlls_dir))
+    except Exception:
+        pass
+
+import datetime
+import hashlib
+import re
+import sqlite3
+import tkinter as tk
+from tkinter import ttk, messagebox
+from PIL import Image, ImageTk
+def on_role_click(role):
+    print(f"{role} selected")
+
+# main window setup
+root = tk.Tk()
+root.title("Login Role")
+root.geometry("400x500")
+root.resizable(False, False)
+
+root.lift()
+root.attributes('-topmost', True)
+root.after_idle(root.attributes, '-topmost', False)
+
+# create a vertical gradient background
+gradient = Image.new('RGB', (400, 500), "#FFFFFF")
+top_color = (90, 95, 140) # dark blueish
+bottom_color = (141, 95, 211) # purple
+
+for y in range(500):
+    r = int(top_color[0] + (bottom_color[0] - top_color[0]) * y / 500)
+    g = int(top_color[1] + (bottom_color[1] - top_color[1]) * y / 500)
+    b = int(top_color[2] + (bottom_color[2] - top_color[2]) * y / 500)
+for x in range(400):
+    gradient.putpixel((x, y), (r, g, b))
+
+bg_image = ImageTk.PhotoImage(gradient)
+bg_label = tk.Label(root, image=bg_image)
+bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+
+# card frame
+card = tk.Frame(root, bg="white", bd=1, relief="solid")
+card.place(relx=0.5, rely=0.5, anchor="center", width=320, height=420)
+
+# title
+title_label = tk.Label(card, text="Login\nRole", font=("Helvetica", 20, "bold"), fg="#4A57C4", bg="white", justify="center")
+title_label.pack(pady=(30, 20))
+
+# divider
+divider = tk.Frame(card, bg="black", height=1, width=280)
+divider.pack(pady=(0, 30))
+
+# button style (only valid options for tk.Button)
+button_style = {"font": ("Helvetica", 12, "bold"), "relief": "raised", "bd": 2}
+
+# admin button
+admin_btn = tk.Button(card, text="Admin", bg="#3D5AFE", fg="white",
+command=lambda: on_role_click("Admin"), **button_style)
+admin_btn.pack(pady=10, ipadx=50, ipady=5)
+
+# instructor button
+instructor_btn = tk.Button(card, text="Instructor", bg="white", fg="black",
+command=lambda: on_role_click("Instructor"), **button_style)
+instructor_btn.pack(pady=10, ipadx=40, ipady=5)
+
+# student button
+student_btn = tk.Button(card, text="Student", bg="white", fg="black",
+command=lambda: on_role_click("Student"), **button_style)
+student_btn.pack(pady=10, ipadx=50, ipady=5)
+
+root.mainloop()
+DB_PATH = "lms_auth.db"
+
+
+# ----------------------------- Data layer -----------------------------
+def now_iso() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def hash_password(pw: str) -> str:
+    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+
+
+def init_db() -> None:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT CHECK(role IN ('student','instructor','admin')) NOT NULL,
+            created_at TEXT NOT NULL,
+            last_login_at TEXT,
+            last_logout_at TEXT
+        );
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS courses(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            status TEXT CHECK(status IN ('active','inactive')) NOT NULL DEFAULT 'active',
+            total_credits INTEGER DEFAULT 0,
+            total_lessons INTEGER DEFAULT 0
+        );
+        """
+    )
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS enrollments(
+            user_id INTEGER NOT NULL,
+            course_id INTEGER NOT NULL,
+            progress REAL NOT NULL DEFAULT 0.0,
+            started_at TEXT,
+            last_access_at TEXT,
+            PRIMARY KEY (user_id, course_id),
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            FOREIGN KEY(course_id) REFERENCES courses(id)
+        );
+        """
+    )
+    con.commit()
+
+    def ensure_user(name, email, pw, role):
+        try:
+            cur.execute(
+                "INSERT INTO users(name,email,password_hash,role,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (name, email, hash_password(pw), role, now_iso()),
+            )
+            con.commit()
+        except sqlite3.IntegrityError:
+            pass
+
+    ensure_user("Admin", "admin@example.com", "Passw0rd!", "admin")
+    ensure_user("Jane Instructor", "jane@org.com", "Passw0rd!", "instructor")
+
+    def ensure_course(title, status="active", credits=10, lessons=8):
+        cur.execute("SELECT id FROM courses WHERE title=?", (title,))
+        if not cur.fetchone():
+            cur.execute(
+                "INSERT INTO courses(title,status,total_credits,total_lessons)"
+                " VALUES(?,?,?,?)",
+                (title, status, credits, lessons),
+            )
+            con.commit()
+
+    ensure_course("Intro to Learning Systems", "active", 10, 6)
+    ensure_course("Pedagogy Fundamentals", "active", 12, 9)
+    con.close()
+
+
+def create_student(name: str, email: str, password: str) -> None:
+    if not re.match(r"[^@]+@[^@]+\.[^@]+", email):
+        raise ValueError("Invalid email format")
+    if len(password) < 6:
+        raise ValueError("Password must be at least 6 characters")
+
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO users(name,email,password_hash,role,created_at)"
+            " VALUES(?,?,?,?,?)",
+            (name, email, hash_password(password), "student", now_iso()),
+        )
+        user_id = cur.lastrowid
+
+        # Auto-enrol a demo course so the dashboard has content
+        cur.execute(
+            "SELECT id FROM courses WHERE title=?", ("Intro to Learning Systems",)
+        )
+        course = cur.fetchone()
+        if course:
+            cur.execute(
+                "INSERT OR IGNORE INTO enrollments"
+                "(user_id, course_id, progress, started_at, last_access_at)"
+                " VALUES(?,?,?,?,?)",
+                (user_id, course[0], 0.26, now_iso(), now_iso()),
+            )
+        con.commit()
+    except sqlite3.IntegrityError:
+        con.close()
+        raise ValueError("Email already exists")
+    con.close()
+
+
+def login_user(email: str, password: str):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute(
+        "SELECT id, name, email, role FROM users WHERE email=? AND password_hash=?",
+        (email, hash_password(password)),
+    )
+    row = cur.fetchone()
+    if not row:
+        con.close()
+        raise ValueError("Invalid credentials")
+    cur.execute("UPDATE users SET last_login_at=? WHERE id=?", (now_iso(), row[0]))
+    con.commit()
+    con.close()
+    return {"id": row[0], "name": row[1], "email": row[2], "role": row[3]}
+
+
+def logout_user(user_id: int) -> None:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("UPDATE users SET last_logout_at=? WHERE id=?", (now_iso(), user_id))
+    con.commit()
+    con.close()
+
+
+def get_user_timestamps(user_id: int):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute(
+        "SELECT created_at, last_login_at, last_logout_at FROM users WHERE id=?",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    con.close()
+    return row if row else ("", "", "")
+
+
+def get_student_courses(user_id: int):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute(
+        """
+        SELECT c.id, c.title, c.status, IFNULL(e.progress, 0.0)
+        FROM courses c
+        JOIN enrollments e ON e.course_id = c.id
+        WHERE e.user_id = ?
+        ORDER BY c.title ASC
+        """,
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    con.close()
+    return [
+        {
+            "course_id": r[0],
+            "title": r[1],
+            "status": r[2],
+            "progress": float(r[3]),
+        }
+        for r in rows
+    ]
+
+
+# ----------------------------- UI styling -----------------------------
+def apply_theme(root: tk.Tk) -> None:
+    root.configure(bg="#F5F7FB")
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    style.configure(".", font=("Segoe UI", 10))
+
+    style.configure(
+        "Primary.TButton", padding=8, relief="flat", background="#4F46E5", foreground="white"
+    )
+    style.map("Primary.TButton", background=[("active", "#4338CA")])
+
+    style.configure(
+        "Secondary.TButton",
+        padding=8,
+        relief="flat",
+        background="#E5E7EB",
+        foreground="#111827",
+    )
+    style.map("Secondary.TButton", background=[("active", "#D1D5DB")])
+
+    style.configure("Web.TEntry", fieldbackground="white", padding=6, relief="flat")
+
+    style.configure("Muted.TLabel", foreground="#6B7280")
+    style.configure("H1.TLabel", font=("Segoe UI Semibold", 18))
+    style.configure("H2.TLabel", font=("Segoe UI Semibold", 14))
+
+    style.configure(
+        "Web.Treeview",
+        background="white",
+        fieldbackground="white",
+        bordercolor="#E5E7EB",
+        rowheight=28,
+    )
+    style.configure(
+        "Web.Treeview.Heading", background="#F3F4F6", foreground="#111827"
+    )
+    style.map("Web.Treeview", background=[("selected", "#EEF2FF")])
+
+    style.configure("Web.Horizontal.TProgressbar", thickness=12)
+
+
+# ----------------------------- Shared UI components -----------------------------
+def make_navbar(parent, title_text, on_logout, user_name_email):
+    navbar = tk.Frame(parent, bg="#FFFFFF", height=56, bd=0, highlightthickness=0)
+    navbar.pack(fill="x", side="top")
+
+    tk.Label(
+        navbar, text=title_text, bg="#FFFFFF", fg="#111827", font=("Segoe UI Semibold", 14)
+    ).pack(side="left", padx=16)
+
+    center = tk.Frame(navbar, bg="#FFFFFF")
+    center.pack(side="left", expand=True)
+    tk.Label(center, text="", bg="#FFFFFF").pack()
+
+    right = tk.Frame(navbar, bg="#FFFFFF")
+    right.pack(side="right")
+    if user_name_email:
+        tk.Label(right, text=user_name_email, bg="#FFFFFF", fg="#4B5563").pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(
+            right, text="Logout", style="Secondary.TButton", command=on_logout
+        ).pack(side="left", padx=(0, 16))
+
+    border = tk.Frame(parent, height=1, bg="#E5E7EB")
+    border.pack(fill="x", side="top")
+    return navbar
+
+
+def make_sidebar(parent, nav_items):
+    sidebar = tk.Frame(parent, bg="#0F172A", width=220)
+    sidebar.pack(fill="y", side="left")
+    tk.Label(
+        sidebar, text="LMS", bg="#0F172A", fg="white", font=("Segoe UI Semibold", 18)
+    ).pack(anchor="w", padx=16, pady=(16, 10))
+    for text, cmd, active in nav_items:
+        bg = "#1E293B" if active else "#0F172A"
+        btn = tk.Button(
+            sidebar,
+            text=text,
+            command=cmd,
+            fg="#E2E8F0",
+            bg=bg,
+            activebackground="#1E293B",
+            activeforeground="white",
+            bd=0,
+            padx=14,
+            pady=10,
+            anchor="w",
+            font=("Segoe UI", 10),
+        )
+        btn.pack(fill="x", padx=8, pady=4)
+    return sidebar
+
+
+def card(parent, title=None):
+    frame = tk.Frame(parent, bg="#FFFFFF", bd=0, highlightthickness=0)
+    container = tk.Frame(frame, bg="#FFFFFF")
+    container.pack(fill="both", expand=True, padx=14, pady=14)
+    if title:
+        tk.Label(
+            container, text=title, bg="#FFFFFF", fg="#111827", font=("Segoe UI Semibold", 12)
+        ).pack(anchor="w", pady=(0, 6))
+    return frame, container
+
+
+# ----------------------------- Tkinter app -----------------------------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("LMS")
+        self.geometry("1080x720")
+        self.minsize(980, 650)
+        apply_theme(self)
+        self.current_user = None
+
+        self.container = tk.Frame(self, bg="#F5F7FB")
+        self.container.pack(fill="both", expand=True)
+
+        self.frames = {
+            "LoginPage": LoginPage(parent=self.container, controller=self),
+            "SignupPage": SignupPage(parent=self.container, controller=self),
+            "StudentDash": StudentDash(parent=self.container, controller=self),
+            "InstructorDash": InstructorDash(parent=self.container, controller=self),
+            "AdminDash": AdminDash(parent=self.container, controller=self),
+            "AccessDenied": AccessDenied(parent=self.container, controller=self),
+        }
+
+        for f in self.frames.values():
+            f.build_once()
+            f.pack_forget()
+
+        self.show("LoginPage")
+
+    def show(self, name: str) -> None:
+        protected = {
+            "StudentDash": ["student"],
+            "InstructorDash": ["instructor"],
+            "AdminDash": ["admin"],
+        }
+        target = name
+        if name in protected:
+            if not self.current_user or self.current_user["role"] not in protected[name]:
+                target = "AccessDenied"
+
+        for key, frame in self.frames.items():
+            if key == target:
+                frame.pack(fill="both", expand=True)
+                frame.on_show()
+            else:
+                frame.pack_forget()
+
+    def do_login(self, email: str, password: str) -> None:
+        try:
+            user = login_user(email, password)
+            self.current_user = user
+            role = user["role"]
+            if role == "student":
+                self.show("StudentDash")
+            elif role == "instructor":
+                self.show("InstructorDash")
+            else:
+                self.show("AdminDash")
+        except ValueError as e:
+            messagebox.showerror("Login failed", str(e))
+
+    def do_logout(self) -> None:
+        if self.current_user:
+            logout_user(self.current_user["id"])
+        self.current_user = None
+        self.show("LoginPage")
+
+    def do_signup_student(self, name: str, email: str, password: str) -> None:
+        try:
+            create_student(name, email, password)
+            messagebox.showinfo("Success", "Account created. You can log in now.")
+            self.show("LoginPage")
+        except ValueError as e:
+            messagebox.showerror("Sign up failed", str(e))
+
+
+# ----------------------------- Page base -----------------------------
+class BasePage(tk.Frame):
+    ROLE = "base"
+
+    def __init__(self, parent, controller: App):
+        super().__init__(parent, bg="#F5F7FB")
+        self.controller = controller
+        self._built = False
+
+    def build_once(self) -> None:
+        if self._built:
+            return
+        self._built = True
+        self.build()
+
+    def build(self) -> None:
+        pass
+
+    def on_show(self) -> None:
+        pass
+
+    def build_shell(self, active_label="Dashboard"):
+        for w in self.winfo_children():
+            w.destroy()
+        user = self.controller.current_user
+        user_text = f"{user['name']} • {user['role']}" if user else ""
+        make_navbar(self, "LMS", self.controller.do_logout, user_text)
+        main = tk.Frame(self, bg="#F5F7FB")
+        main.pack(fill="both", expand=True)
+        make_sidebar(main, [("Home", lambda: None, True)])
+        content = tk.Frame(main, bg="#F5F7FB")
+        content.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            content,
+            text=active_label,
+            bg="#F5F7FB",
+            fg="#111827",
+            font=("Segoe UI Semibold", 18),
+        ).pack(anchor="w", padx=18, pady=(16, 8))
+        return content
+
+
+# ----------------------------- Pages -----------------------------
+class LoginPage(BasePage):
+    def build(self):
+        self.configure(bg="#FFFFFF")
+        wrapper = tk.Frame(self, bg="#FFFFFF")
+        wrapper.pack(expand=True)
+
+        card_frame, inner = card(wrapper)
+        card_frame.pack()
+
+        tk.Label(
+            inner, text="Welcome back", bg="#FFFFFF", font=("Segoe UI Semibold", 18)
+        ).pack(anchor="w", pady=(0, 2))
+        ttk.Label(
+            inner, text="Please sign in to your account", style="Muted.TLabel"
+        ).pack(anchor="w", pady=(0, 12))
+
+        form = tk.Frame(inner, bg="#FFFFFF")
+        form.pack(fill="x")
+        ttk.Label(form, text="Email").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.email_var = tk.StringVar()
+        ttk.Entry(
+            form, textvariable=self.email_var, width=36, style="Web.TEntry"
+        ).grid(row=1, column=0, sticky="we", pady=(0, 10))
+        ttk.Label(form, text="Password").grid(row=2, column=0, sticky="w", pady=(0, 4))
+        self.pass_var = tk.StringVar()
+        ttk.Entry(
+            form, textvariable=self.pass_var, width=36, show="*", style="Web.TEntry"
+        ).grid(row=3, column=0, sticky="we")
+
+        actions = tk.Frame(inner, bg="#FFFFFF")
+        actions.pack(fill="x", pady=(14, 0))
+        ttk.Button(
+            actions, text="Sign in", style="Primary.TButton", command=self._login
+        ).pack(fill="x")
+        tk.Frame(inner, height=10, bg="#FFFFFF").pack()
+        ttk.Button(
+            inner,
+            text="Create student account",
+            style="Secondary.TButton",
+            command=lambda: self.controller.show("SignupPage"),
+        ).pack(fill="x")
+
+        ttk.Label(
+            inner,
+            text="Instructors cannot sign up. Ask admin to create your account.",
+            style="Muted.TLabel",
+        ).pack(pady=(10, 0), anchor="w")
+
+    def _login(self):
+        email = self.email_var.get().strip()
+        pw = self.pass_var.get()
+        if not email or not pw:
+            messagebox.showwarning("Missing info", "Please enter email and password.")
+            return
+        self.controller.do_login(email, pw)
+
+
+class SignupPage(BasePage):
+    def build(self):
+        self.configure(bg="#FFFFFF")
+        wrapper = tk.Frame(self, bg="#FFFFFF")
+        wrapper.pack(expand=True)
+
+        card_frame, inner = card(wrapper)
+        card_frame.pack()
+        tk.Label(
+            inner,
+            text="Create your student account",
+            bg="#FFFFFF",
+            font=("Segoe UI Semibold", 18),
+        ).pack(anchor="w", pady=(0, 8))
+
+        form = tk.Frame(inner, bg="#FFFFFF")
+        form.pack(fill="x")
+        ttk.Label(form, text="Name").grid(row=0, column=0, sticky="w")
+        self.name_var = tk.StringVar()
+        ttk.Entry(
+            form, textvariable=self.name_var, width=36, style="Web.TEntry"
+        ).grid(row=1, column=0, sticky="we", pady=(0, 8))
+
+        ttk.Label(form, text="Email").grid(row=2, column=0, sticky="w")
+        self.email_var = tk.StringVar()
+        ttk.Entry(
+            form, textvariable=self.email_var, width=36, style="Web.TEntry"
+        ).grid(row=3, column=0, sticky="we", pady=(0, 8))
+
+        ttk.Label(form, text="Password").grid(row=4, column=0, sticky="w")
+        self.pass_var = tk.StringVar()
+        ttk.Entry(
+            form, textvariable=self.pass_var, width=36, show="*", style="Web.TEntry"
+        ).grid(row=5, column=0, sticky="we", pady=(0, 8))
+
+        ttk.Button(
+            inner, text="Create account", style="Primary.TButton", command=self._signup
+        ).pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            inner,
+            text="Back to sign in",
+            style="Secondary.TButton",
+            command=lambda: self.controller.show("LoginPage"),
+        ).pack(fill="x", pady=(8, 0))
+
+        ttk.Label(
+            inner,
+            text="Only students can sign up. Instructors/Admins are created by Admin.",
+            style="Muted.TLabel",
+        ).pack(pady=(10, 0), anchor="w")
+
+    def _signup(self):
+        name = self.name_var.get().strip()
+        email = self.email_var.get().strip()
+        pw = self.pass_var.get()
+        if not name or not email or not pw:
+            messagebox.showwarning("Missing info", "Please fill all fields.")
+            return
+        self.controller.do_signup_student(name, email, pw)
+
+
+class BaseDash(BasePage):
+    ROLE = "base"
+
+    def on_show(self):
+        super().on_show()
+        for w in self.winfo_children():
+            w.destroy()
+        self.content = self.build_shell(active_label=f"{self.ROLE.title()} Dashboard")
+        u = self.controller.current_user
+        if not u:
+            return
+        created_at, last_login, last_logout = get_user_timestamps(u["id"])
+        info_card, inner = card(self.content)
+        info_card.pack(fill="x", padx=18, pady=(0, 10))
+        ttk.Label(
+            inner,
+            text=f"Signed in as {u['name']} ({u['email']}) • Role: {u['role']}",
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            inner,
+            text=(
+                f"Created: {created_at} • Last login: {last_login or '-'} • "
+                f"Last logout: {last_logout or '-'}"
+            ),
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+
+
+class StudentDash(BaseDash):
+    ROLE = "student"
+
+    def on_show(self):
+        super().on_show()
+
+        kpi_row = tk.Frame(self.content, bg="#F5F7FB")
+        kpi_row.pack(fill="x", padx=18)
+        for title, value in [("Active Courses", "1"), ("Credits Earned", "0"), ("Overall Progress", "26%")]:
+            f, inner = card(kpi_row, title=title)
+            f.pack(side="left", fill="x", expand=True, padx=6, pady=(0, 10))
+            tk.Label(inner, text=value, bg="#FFFFFF", fg="#111827", font=("Segoe UI Semibold", 20)).pack(anchor="w")
+
+        row = tk.Frame(self.content, bg="#F5F7FB")
+        row.pack(fill="both", expand=True, padx=18, pady=(0, 18))
+
+        c1, inner1 = card(row, title="My Courses")
+        c1.pack(side="left", fill="both", expand=True, padx=(0, 9))
+        self.tree = ttk.Treeview(
+            inner1,
+            columns=("title", "status", "progress"),
+            show="headings",
+            style="Web.Treeview",
+            height=12,
+        )
+        self.tree.heading("title", text="Title")
+        self.tree.heading("status", text="Status")
+        self.tree.heading("progress", text="Progress")
+        self.tree.column("title", width=340, anchor="w")
+        self.tree.column("status", width=100, anchor="center")
+        self.tree.column("progress", width=120, anchor="center")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select_course)
+
+        c2, inner2 = card(row, title="Course Progress")
+        c2.pack(side="left", fill="both", expand=False, padx=(9, 0))
+        self.progress = ttk.Progressbar(
+            inner2,
+            orient="horizontal",
+            length=280,
+            mode="determinate",
+            maximum=100,
+            style="Web.Horizontal.TProgressbar",
+        )
+        self.progress.pack(pady=(6, 6), anchor="w")
+        self.progress_label = ttk.Label(
+            inner2, text="Select a course to view progress", style="Muted.TLabel"
+        )
+        self.progress_label.pack(anchor="w")
+
+        self._courses_cache = []
+        self._load_courses()
+
+    def _load_courses(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._courses_cache = []
+        u = self.controller.current_user
+        if not u:
+            return
+        courses = get_student_courses(u["id"])
+        if not courses:
+            self.progress["value"] = 0
+            self.progress_label.config(text="No courses yet.")
+            return
+        for c in courses:
+            self._courses_cache.append(c)
+            pct = f"{int(round(c['progress'] * 100))}%"
+            self.tree.insert(
+                "", "end", iid=f"c{c['course_id']}", values=(c["title"], c["status"].title(), pct)
+            )
+        first = f"c{courses[0]['course_id']}"
+        self.tree.selection_set(first)
+        self._update_progress_display(courses[0])
+
+    def _on_select_course(self, _evt):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        cid = int(sel[0][1:])
+        for c in self._courses_cache:
+            if c["course_id"] == cid:
+                self._update_progress_display(c)
+                break
+
+    def _update_progress_display(self, course):
+        pct = int(round(course["progress"] * 100))
+        self.progress["value"] = pct
+        self.progress_label.config(text=f"{course['title']} — {pct}% complete")
+
+
+class InstructorDash(BaseDash):
+    ROLE = "instructor"
+
+    def on_show(self):
+        super().on_show()
+        f, inner = card(self.content, title="Overview")
+        f.pack(fill="x", padx=18, pady=(0, 12))
+        ttk.Label(
+            inner, text="Manage courses, lessons, and classrooms (coming updates).", style="Muted.TLabel"
+        ).pack(anchor="w")
+
+
+class AdminDash(BaseDash):
+    ROLE = "admin"
+
+    def on_show(self):
+        super().on_show()
+        f, inner = card(self.content, title="Admin Panel")
+        f.pack(fill="x", padx=18, pady=(0, 12))
+        ttk.Label(
+            inner, text="Create instructor accounts and manage settings (coming updates).", style="Muted.TLabel"
+        ).pack(anchor="w")
+
+
+class AccessDenied(BasePage):
+    def build(self):
+        self.configure(bg="#FFFFFF")
+        wrapper = tk.Frame(self, bg="#FFFFFF")
+        wrapper.pack(expand=True)
+        card_frame, inner = card(wrapper)
+        card_frame.pack()
+        tk.Label(
+            inner, text="Access denied", bg="#FFFFFF", font=("Segoe UI Semibold", 18), fg="#B91C1C"
+        ).pack()
+        ttk.Button(
+            inner,
+            text="Back to sign in",
+            style="Secondary.TButton",
+            command=lambda: self.controller.show("LoginPage"),
+        ).pack(pady=(12, 0))
+
+
+# ----------------------------- Main -----------------------------
+if __name__ == "__main__":
+    init_db()
+    app = App()
+    app.mainloop()
